@@ -1,0 +1,189 @@
+diff --git a/common/src/cdng.rs b/common/src/cdng.rs
+index dd1d85b..2ccd0a5 100644
+--- a/common/src/cdng.rs
++++ b/common/src/cdng.rs
+@@ -504,8 +504,12 @@ fn read_dng_info(tiff: &mut TiffReader, root: &[IfdEntry], exif: &[IfdEntry]) ->
+         .filter(|v| v.len() == 2 && v[0] > 0.0 && v[1] > 0.0 && v[0] <= MAX_DIMENSION as f64 && v[1] <= MAX_DIMENSION as f64)
+         .map(|v| (v[0].round() as u32, v[1].round() as u32));
+     let first = |v: Option<Vec<f64>>| v.and_then(|v| v.first().copied()).filter(|x| x.is_finite() && *x > 0.0);
++    // DefaultScale: horizontal, vertical. Sensor Lab writes it for squeezed recipes.
++    let pixel_aspect = number(root, 0xC61E)
++        .filter(|v| v.len() == 2 && v.iter().all(|x| x.is_finite() && *x > 0.0))
++        .map(|v| v[0] / v[1]);
+     fsg2::DngInfo {
+-        make, model, serial, software, lens_model, frame_size,
++        make, model, serial, software, lens_model, frame_size, pixel_aspect,
+         frame_rate: first(number(root, 0xC764)).filter(|fps| *fps <= MAX_FPS),
+         exposure_s: first(number(exif, 0x829A)),
+         iso: first(number(exif, 0x8827)).map(|iso| iso.round() as u32),
+diff --git a/common/src/fsg2.rs b/common/src/fsg2.rs
+index 87e4d32..79800b1 100644
+--- a/common/src/fsg2.rs
++++ b/common/src/fsg2.rs
+@@ -286,6 +286,11 @@ pub struct DngInfo {
+     pub lens_model: Option<String>,
+     /// DefaultCropSize: the size of the developed picture.
+     pub frame_size: Option<(u32, u32)>,
++    /// DefaultScale, horizontal over vertical: how much wider than tall one
++    /// stored pixel is on the sensor. 1 (or None) for square pixels; about 2
++    /// for a horizontally squeezed ("anamorphic") Sensor Lab recipe such as
++    /// 3024x4030, where the ISP keeps one column in two.
++    pub pixel_aspect: Option<f64>,
+     pub frame_rate: Option<f64>,
+     pub exposure_s: Option<f64>,
+     pub iso: Option<u32>,
+@@ -424,6 +429,10 @@ pub fn to_messages_with(frames: &[(Record, DngInfo)], options: &Options) -> Resu
+         .map(|event| accel_in_gyro_axes(level_counts(event)))
+         .unwrap_or([0.0; 3]);
+ 
++    // One pixel aspect for the whole take: lossless rebuilds the root IFD of
++    // the frames it compresses, so not every frame need carry DefaultScale.
++    let aspect = frames.iter().map(|(_, dng)| pixel_aspect(dng)).find(|pa| *pa != 1.0).unwrap_or(1.0);
++
+     let header = gyroflow_proto::Header {
+         camera: Some(gyroflow_proto::header::CameraMetadata {
+             camera_brand: first_dng.make.clone().unwrap_or_else(|| "SIGMA".to_owned()),
+@@ -449,7 +458,9 @@ pub fn to_messages_with(frames: &[(Record, DngInfo)], options: &Options) -> Resu
+             imu_sample_rate: (1.0e12 / first.sample_period_ps as f64).round() as u32,
+             frame_readout_time_us: first.readout_ns as f64 / 1000.0,
+             frame_readout_direction: gyroflow_proto::header::clip_metadata::ReadoutDirection::TopToBottom as i32,
+-            pixel_aspect_ratio: 1.0,
++            // Gyroflow turns this into the lens profile's input_horizontal_stretch, so
++            // "Disable Gyroflow's stretch" can widen the clip when the host desqueezed it.
++            pixel_aspect_ratio: aspect as f32,
+             ..Default::default()
+         }),
+     };
+@@ -461,6 +472,7 @@ pub fn to_messages_with(frames: &[(Record, DngInfo)], options: &Options) -> Resu
+     // at, so it only describes the frames still there.
+     let zoom = zoom_start(frames);
+ 
++
+     let vd_positions = vd_frame_positions(frames, fps)?;
+     let mut next_global: u64 = 0;
+     let mut messages = Vec::with_capacity(frames.len());
+@@ -503,7 +515,7 @@ pub fn to_messages_with(frames: &[(Record, DngInfo)], options: &Options) -> Resu
+         }
+         for (_, value) in level_iter { held_accel = value; }
+ 
+-        let lens = lens_data(lens_table, zoom, record, dng, width, height, options);
++        let lens = lens_data(lens_table, zoom, record, dng, width, height, aspect, options);
+         let frame = gyroflow_proto::FrameMetadata {
+             start_timestamp_us: start,
+             end_timestamp_us: start + record.readout_ns as f64 / 1000.0,
+@@ -547,8 +559,34 @@ pub fn zoom_start(frames: &[(Record, DngInfo)]) -> Option<f64> {
+     focals.any(|mm| (mm - start).abs() >= SAME_FOCAL_MM).then_some(start)
+ }
+ 
+-fn lens_data(table: Option<&LensTable>, zoom: Option<f64>, record: &Record, dng: &DngInfo, width: u32, height: u32, options: &Options) -> gyroflow_proto::LensData {
++/// The DNG's pixel aspect (DefaultScale), when it is a plausible one; 1 otherwise.
++pub fn pixel_aspect(dng: &DngInfo) -> f64 {
++    dng.pixel_aspect.filter(|pa| pa.is_finite() && (0.2..=5.0).contains(pa) && (pa - 1.0).abs() > 1e-3).unwrap_or(1.0)
++}
++
++/// The camera matrix of a frame whose stored pixels may not be square.
++///
++/// It is worked out on the picture stretched back to square pixels, `wide` by
++/// `height` (`wide` = stored width times the pixel aspect), with one focal
++/// length for both axes. The header's `pixel_aspect_ratio` becomes Gyroflow's
++/// `input_horizontal_stretch`, and Gyroflow applies the lens model in that
++/// desqueezed space: stretching the input first, or taking a clip the host has
++/// already desqueezed when "Disable Gyroflow's stretch" is on. Per-frame
++/// matrices are used as they are (not rescaled), so they must already be there.
++fn intrinsics(focal_desqueezed: f64, wide: u32, height: u32) -> Vec<f32> {
++    let f = focal_desqueezed as f32;
++    vec![f, 0.0, wide as f32 / 2.0, 0.0, f, height as f32 / 2.0, 0.0, 0.0, 1.0]
++}
++
++fn lens_data(table: Option<&LensTable>, zoom: Option<f64>, record: &Record, dng: &DngInfo, width: u32, height: u32, aspect: f64, options: &Options) -> gyroflow_proto::LensData {
+     let distance_mm = dng.subject_distance_m.map(|m| m * 1000.0);
++    // A squeezed recording (Sensor Lab 3024x4030: every line, one column in
++    // two) has pixels about twice as wide as tall. Everything below is worked
++    // out on the picture stretched back to square pixels, `wide` by `height`,
++    // and the camera matrix then takes the two focal lengths apart. Before,
++    // both were the horizontal one, so Gyroflow took the frame for half its
++    // real height in angle and zoomed in far too much.
++    let wide = ((width as f64 * aspect).round() as u32).max(1);
+     // No focal length from the mount: a lens without electronic contacts. The
+     // camera's correction table may still be the last electronic lens's, so it
+     // and the opcode are not used; the user's focal length is, or nothing.
+@@ -558,10 +596,11 @@ fn lens_data(table: Option<&LensTable>, zoom: Option<f64>, record: &Record, dng:
+             ..Default::default()
+         };
+         if let Some(mm) = options.manual_focal_mm.filter(|mm| mm.is_finite() && *mm > 0.0) {
+-            let fx = lensfit::focal_px(width, mm, record.crop[2]) as f32;
++            // Rounded as the matrix stores it, so the fit and the matrix agree.
++            let f = (lensfit::focal_px(width, mm, record.crop[2]) * aspect) as f32 as f64;
+             lens.focal_length_mm = Some(mm as f32);
+-            lens.camera_intrinsic_matrix = vec![fx, 0.0, width as f32 / 2.0, 0.0, fx, height as f32 / 2.0, 0.0, 0.0, 1.0];
+-            let k = lensfit::generic_rectilinear(mm, width, height, fx as f64, options.manual_corner);
++            lens.camera_intrinsic_matrix = intrinsics(f, wide, height);
++            let k = lensfit::generic_rectilinear(mm, wide, height, f, options.manual_corner);
+             lens.distortion = Some(gyroflow_proto::lens_data::Distortion::OpencvFisheye(gyroflow_proto::OpenCvFisheye {
+                 coefficients: k.iter().map(|v| *v as f32).collect(),
+             }));
+@@ -588,12 +627,10 @@ fn lens_data(table: Option<&LensTable>, zoom: Option<f64>, record: &Record, dng:
+         ..Default::default()
+     };
+     let fitted = focal_mm.zip(kr).and_then(|(focal_mm, kr)| {
+-        lensfit::fit(kr, width, height, lensfit::focal_px(width, focal_mm, record.crop[2]))
++        lensfit::fit(kr, wide, height, lensfit::focal_px(width, focal_mm, record.crop[2]) * aspect)
+     });
+-    if let Some((coefficients, fx)) = fitted {
+-        let (cx, cy) = (width as f32 / 2.0, height as f32 / 2.0);
+-        let fx = fx as f32;
+-        lens.camera_intrinsic_matrix = vec![fx, 0.0, cx, 0.0, fx, cy, 0.0, 0.0, 1.0];
++    if let Some((coefficients, f)) = fitted {
++        lens.camera_intrinsic_matrix = intrinsics(f, wide, height);
+         lens.distortion = Some(gyroflow_proto::lens_data::Distortion::OpencvFisheye(gyroflow_proto::OpenCvFisheye {
+             coefficients: coefficients.iter().map(|v| *v as f32).collect(),
+         }));
+@@ -1016,6 +1053,48 @@ mod tests {
+         assert_eq!(lens.focal_length_mm, Some(28.0));
+     }
+ 
++    #[test]
++    fn a_squeezed_recipe_gets_its_vertical_focal_length_from_default_scale() {
++        // Sensor Lab 3024x4030 (A001_122, 2026-12-07): mode 231, every one of
++        // 4040 lines read 6048 wide, the ISP keeps one column in two; the DNG
++        // is 3024x4020 with DefaultScale 1.9893 : 1.
++        let opcode = [1.000334, -0.01484, 0.00518, -0.009761];
++        let mode = SensorMode { hmax: 445, read_w: 6048, lines: 4040, bin_h: 1, bin_v: 1 };
++        let mut r = record_v2(0, 0, vec![[0, 0, 0]]);
++        r.mode_id = 231;
++        r.readout_ns = mode.readout_ns();
++        r.crop = mode.crop();
++        r.sensor_mode = Some(mode);
++        let squeezed = DngInfo { frame_size: Some((3024, 4020)), pixel_aspect: Some(1.9893), focal_length_mm: Some(28.0), warp_rectilinear: Some(opcode), ..dng() };
++        // The second frame, compressed by lossless, has lost DefaultScale.
++        let bare = DngInfo { pixel_aspect: None, ..squeezed.clone() };
++        let messages = to_messages(&with_vd(vec![(r.clone(), squeezed.clone()), (record_v2(1, 1, vec![[0, 0, 0]]), bare)])).unwrap();
++        let m = &lens_of(&messages[0]).camera_intrinsic_matrix;
++        let m1 = &lens_of(&messages[1]).camera_intrinsic_matrix;
++        assert!(m1[0] == m1[4] && m1[2] == 3008.0, "frame 2 keeps the take's aspect: {m1:?}");
++        let (fx, fy) = (m[0] as f64, m[4] as f64);
++        // One focal length, on the desqueezed picture: what the same lens gives
++        // a square-pixel 6K frame (3024 * 1.9893 = 6016 across the 35.9 mm).
++        assert_eq!(fx, fy);
++        assert!((fy / (6000.0 * 28.0 / 35.9 * 1.000334) - 1.0).abs() < 0.005, "fy {fy}");
++        // Centred on the desqueezed picture, 6016 by 4020.
++        assert_eq!((m[2], m[5]), (3008.0, 2010.0));
++        let clip = messages[0].header.as_ref().unwrap().clip.as_ref().unwrap();
++        assert!((clip.pixel_aspect_ratio as f64 - 1.9893).abs() < 1e-4, "header carries the pixel aspect");
++        // Same distortion as the desqueezed picture would get.
++        let wide = DngInfo { frame_size: Some((6016, 4020)), pixel_aspect: None, ..squeezed.clone() };
++        let plain = to_messages(&with_vd(vec![(r.clone(), wide)])).unwrap();
++        for (a, b) in fisheye(lens_of(&messages[0])).iter().zip(fisheye(lens_of(&plain[0]))) {
++            assert!((a - b).abs() < 1e-4, "{a} vs {b}");
++        }
++        // A square-pixel DNG is unchanged: one focal length for both axes.
++        let square = DngInfo { pixel_aspect: Some(1.0), ..squeezed };
++        let one = to_messages(&with_vd(vec![(r, square)])).unwrap();
++        let m = &lens_of(&one[0]).camera_intrinsic_matrix;
++        assert_eq!(m[0], m[4]);
++        assert_eq!(one[0].header.as_ref().unwrap().clip.as_ref().unwrap().pixel_aspect_ratio, 1.0);
++    }
++
+     #[test]
+     fn version_2_uses_each_frames_opcode_and_calibrated_focal_length() {
+         let opcode = [1.000334, -0.01484, 0.00518, -0.009761];
